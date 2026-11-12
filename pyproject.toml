@@ -1,0 +1,12 @@
+[tool.pytest.ini_options]
+testpaths = ["tests", "ml/tests"]
+pythonpath = ["."]
+addopts = "-ra --import-mode=importlib"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+exclude = [".tools", ".venv", "dataset", "models", "runs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
