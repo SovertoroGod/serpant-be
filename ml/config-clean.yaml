@@ -1,0 +1,17 @@
+dataset_path: ../../dataset-clean
+models_dir: ../models
+runs_dir: ../runs
+results_dir: ../results
+model: mobilenetv2
+image_size: [224, 224]
+batch_size: 32
+epochs: 30
+seed: 42
+learning_rate: 0.001
+confidence_threshold: 0.6
+augmentation:
+  rotation_range: 20
+  width_shift_range: 0.1
+  height_shift_range: 0.1
+  horizontal_flip: true
+early_stopping_patience: 5
