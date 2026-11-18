@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
+import re
 import os
 import secrets
 import time
@@ -52,16 +54,33 @@ _STATE_TTL_SECONDS = 60 * 5
 def register_oauth_routes(auth_bp: Blueprint) -> None:
     """Attach the OAuth 2 login and callback routes to the auth blueprint."""
 
+    @auth_bp.after_request
+    def prevent_auth_caching(response):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
     def oauth_login(provider: str):
         error = _provider_error(provider)
         if error is not None:
             return error
+
+        browser_challenge = None
+        if request.method == "POST":
+            payload = request.get_json(silent=True)
+            browser_challenge = payload.get("browser_challenge") if isinstance(payload, dict) else None
+            if provider != "google" or not isinstance(browser_challenge, str) or not re.fullmatch(r"[0-9a-f]{64}", browser_challenge):
+                return jsonify(error="invalid_flow", message="Invalid browser challenge"), 400
+            if not os.getenv("OAUTH_GOOGLE_REDIRECT_URI"):
+                return jsonify(error="missing_redirect", message="Google callback URL is not configured"), 503
 
         verifier = secrets.token_urlsafe(64)
         challenge = create_code_challenge(verifier)
         state = ""
         for _ in range(5):
             state = create_oauth_state()
+            if browser_challenge is not None:
+                state = f"browser.{browser_challenge}.{state}"
             try:
                 _store_oauth_state(provider, state, verifier, challenge)
                 break
@@ -80,17 +99,31 @@ def register_oauth_routes(auth_bp: Blueprint) -> None:
             "code_challenge": challenge,
             "code_challenge_method": "S256",
         }
-        return redirect(_provider_config(provider)["auth_endpoint"] + "?" + _urlencode(params))
+        authorization_url = _provider_config(provider)["auth_endpoint"] + "?" + _urlencode(params)
+        if browser_challenge is not None:
+            return jsonify(authorization_url=authorization_url, state=state)
+        return redirect(authorization_url)
 
     def oauth_callback(provider: str):
         error = _provider_error(provider)
         if error is not None:
             return error
 
-        state = request.args.get("state", "")
-        code = request.args.get("code", "")
-        if not state or not code:
+        payload = request.get_json(silent=True) if request.method == "POST" else request.args
+        if not isinstance(payload, (dict, MultiDict)):
             return jsonify(error="invalid_flow", message="Missing OAuth state or code"), 400
+        state = payload.get("state", "")
+        code = payload.get("code", "")
+        if not isinstance(state, str) or not isinstance(code, str) or not state or not code or len(state) > 255 or len(code) > 4096:
+            return jsonify(error="invalid_flow", message="Missing or invalid OAuth state or code"), 400
+        if state.startswith("browser."):
+            browser_verifier = payload.get("browser_verifier", "")
+            parts = state.split(".")
+            if request.method != "POST" or len(parts) != 3 or not isinstance(browser_verifier, str) or not re.fullmatch(r"[0-9a-f]{64}", browser_verifier):
+                return jsonify(error="invalid_state", message="Invalid browser verification"), 400
+            digest = hashlib.sha256(browser_verifier.encode("ascii")).hexdigest()
+            if not re.fullmatch(r"[0-9a-f]{64}", parts[1]) or not hmac.compare_digest(parts[1], digest):
+                return jsonify(error="invalid_state", message="Invalid browser verification"), 400
 
         try:
             state_row = _consume_oauth_state(provider, state)
@@ -118,7 +151,10 @@ def register_oauth_routes(auth_bp: Blueprint) -> None:
             or identity.get("login")
             or email.split("@", 1)[0]
         )
-        user = _upsert_oauth_user(provider, identity.get("id"), email, display_name)
+        try:
+            user = _upsert_oauth_user(provider, identity.get("id"), email, display_name)
+        except ValueError:
+            return jsonify(error="account_exists", message="Sign in using your existing account method; automatic account linking is disabled"), 409
         session_token = create_session_token(user.email, user.provider, user.id)
         expires_at = time.time() + 60 * 60 * 24 * 7
         return (
@@ -137,7 +173,7 @@ def register_oauth_routes(auth_bp: Blueprint) -> None:
         )
 
     auth_bp.add_url_rule(
-        "/oauth/<provider>/login", view_func=oauth_login, methods=["GET"]
+        "/oauth/<provider>/login", view_func=oauth_login, methods=["GET", "POST"]
     )
     auth_bp.add_url_rule(
         "/oauth/<provider>/callback", view_func=oauth_callback, methods=["GET", "POST"]
@@ -259,9 +295,9 @@ def _consume_oauth_state(provider: str, state: str) -> _ConsumedState:
 
     consumed = _ConsumedState(row.provider, row.state, row.verifier, row.challenge)
     expired = time.time() - row.created_at > _STATE_TTL_SECONDS
-    db.session.delete(row)
+    deleted = db.session.query(OAuthState).filter(OAuthState.id == row.id).delete(synchronize_session=False)
     db.session.commit()
-    if expired:
+    if expired or deleted != 1:
         raise InvalidOauthStateError()
     return consumed
 
@@ -286,8 +322,8 @@ def _exchange_code(provider: str, verifier: str, code: str) -> Dict[str, Any]:
 
     token_response = _post_form(config["token_endpoint"], token_payload)
     tokens = _parse_json(token_response, provider)
-    access_token = tokens.get("access_token")
-    if not access_token:
+    access_token = tokens.get("access_token") if isinstance(tokens, dict) else None
+    if not isinstance(access_token, str) or not access_token:
         raise OauthExchangeError(provider, "token response missing access_token")
 
     headers = {
@@ -296,13 +332,17 @@ def _exchange_code(provider: str, verifier: str, code: str) -> Dict[str, Any]:
         "User-Agent": "serpent-snap-auth",
     }
     profile = _parse_json(_get_json(config["userinfo_endpoint"], headers), provider)
+    if not isinstance(profile, dict):
+        raise OauthExchangeError(provider, "invalid profile response")
     profile.setdefault("id", profile.get("sub") or profile.get("login") or "")
 
     if not profile.get("email"):
         profile["email"] = _fetch_primary_email(provider, config, headers)
 
-    if not profile.get("email"):
-        raise OauthExchangeError(provider, "profile response missing email")
+    if not profile.get("email") or not profile.get("id"):
+        raise OauthExchangeError(provider, "profile response missing email or identity")
+    if provider == "google" and profile.get("verified_email") is not True:
+        raise OauthExchangeError(provider, "Google email is not verified")
     return profile
 
 
@@ -338,7 +378,7 @@ def _post_form(url: str, payload: MultiDict) -> Any:
     )
     try:
         with urlopen(req, timeout=15) as response:
-            return response
+            return _parse_json(response, "upstream")
     except Exception as exc:  # noqa: BLE001 - network layer
         raise OauthExchangeError(None, f"network failure: {exc}") from exc
 
@@ -347,12 +387,14 @@ def _get_json(url: str, headers: Dict[str, str]) -> Any:
     req = Request(url, headers=headers, method="GET")
     try:
         with urlopen(req, timeout=15) as response:
-            return response
+            return _parse_json(response, "upstream")
     except Exception as exc:  # noqa: BLE001 - network layer
         raise OauthExchangeError(None, f"network failure: {exc}") from exc
 
 
 def _parse_json(response: Any, provider: str) -> Any:
+    if isinstance(response, (dict, list)):
+        return response
     if getattr(response, "status", 200) != 200:
         body = response.read().decode("utf-8", "replace")[:200]
         raise OauthExchangeError(provider, f"HTTP {response.status}: {body}")
@@ -383,12 +425,12 @@ def _upsert_oauth_user(provider: str, provider_id: Any, email: str, display_name
             .filter(User.provider == provider, User.provider_id == provider_id)
             .one_or_none()
         )
+    if user is not None and user.password_hash:
+        raise ValueError("Explicit account linking is required")
     if user is None:
-        # Link to an existing local account with the same email, if any.
-        user = db.session.query(User).filter(User.email == email).one_or_none()
-        if user is not None:
-            user.provider = provider
-            user.provider_id = provider_id
+        existing = db.session.query(User).filter(User.email == email).one_or_none()
+        if existing is not None:
+            raise ValueError("Explicit account linking is required")
     if user is None:
         now = time.time()
         user = User(

@@ -73,11 +73,11 @@ def register_auth_routes(auth_bp) -> None:
             return jsonify(error="invalid_email", message="email must be a valid address"), 400
         if not isinstance(display_name, str) or not display_name.strip():
             return jsonify(error="invalid_username", message="username is required"), 400
-        if provider not in ("local", "google", "github"):
+        if provider != "local":
             return (
                 jsonify(
                     error="unsupported_provider",
-                    message="provider must be local, google, or github",
+                    message="Use OAuth to sign in with an external provider",
                 ),
                 400,
             )
@@ -121,11 +121,11 @@ def register_auth_routes(auth_bp) -> None:
 
         if not _is_safe_identifier(email):
             return jsonify(error="invalid_email", message="email must be a valid address"), 400
-        if provider not in ("local", "google", "github"):
+        if provider != "local":
             return (
                 jsonify(
                     error="unsupported_provider",
-                    message="provider must be local, google, or github",
+                    message="Use OAuth to sign in with an external provider",
                 ),
                 400,
             )
