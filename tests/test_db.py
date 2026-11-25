@@ -11,7 +11,7 @@ def test_schema_is_created_without_seed_credentials(app):
         tables = {
             row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-        assert {"users", "cards", "snakes"} <= tables
+        assert {"users", "cards", "snakes", "snake_cards"} <= tables
         assert db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
         assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
 

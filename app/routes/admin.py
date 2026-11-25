@@ -11,6 +11,7 @@ from app.services.admin import (
     authenticate_admin_login,
     is_valid_email,
     list_admin_species_cards,
+    parse_species_query_params,
     revoke_admin_session,
     upsert_species_card,
     validate_card_payload,
@@ -88,7 +89,14 @@ def admin_logout():
 def admin_list_species_cards():
     try:
         verify_admin_bearer(request.headers.get("Authorization", ""))
-        return jsonify({"cards": list_admin_species_cards()}), 200
+        params = parse_species_query_params(request.args)
+        result = list_admin_species_cards(
+            q=str(params["q"]),
+            venomous=params["venomous"],  # type: ignore[arg-type]
+            page=int(params["page"]),  # type: ignore[arg-type]
+            per_page=int(params["per_page"]),  # type: ignore[arg-type]
+        )
+        return jsonify(result), 200
     except AdminServiceError as exc:
         return _error_response(exc)
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import secrets
 import time
+from collections.abc import Mapping
 
 from app.models.admin import (
     ALLOWED_LABELS,
@@ -310,18 +312,132 @@ def _admin_slot_dict(label: str, card: SnakeCard | None) -> dict[str, object]:
     }
 
 
-def list_public_species_cards() -> list[dict[str, object]]:
-    cards_by_label = {card.label: card for card in db.session.query(SnakeCard).all()}
-    return [
-        _public_card_dict(cards_by_label[label])
-        for label in ALLOWED_LABELS
-        if label in cards_by_label
-    ]
+def parse_species_query_params(args: Mapping[str, str]) -> dict[str, object]:
+    """Validate optional search, venom filter, and pagination query parameters."""
+    raw_q = args.get("q", "")
+    q = raw_q.strip() if isinstance(raw_q, str) else ""
+
+    raw_venom = args.get("venomous", "").strip().lower()
+    venomous: bool | None
+    if raw_venom in ("", "all"):
+        venomous = None
+    elif raw_venom in ("true", "1", "venomous"):
+        venomous = True
+    elif raw_venom in ("false", "0", "non-venomous", "non_venomous"):
+        venomous = False
+    else:
+        raise AdminServiceError(
+            "invalid_filter",
+            "venomous must be one of: all, venomous, non-venomous.",
+            400,
+        )
+
+    raw_page = args.get("page", "1").strip()
+    raw_per_page = args.get("per_page", "6").strip()
+    try:
+        page = int(raw_page)
+        per_page = int(raw_per_page)
+    except ValueError as exc:
+        raise AdminServiceError(
+            "invalid_pagination",
+            "page and per_page must be positive integers.",
+            400,
+        ) from exc
+
+    if page < 1 or per_page < 1 or per_page > 50:
+        raise AdminServiceError(
+            "invalid_pagination",
+            "page must be >= 1 and per_page must be between 1 and 50.",
+            400,
+        )
+
+    return {"q": q, "venomous": venomous, "page": page, "per_page": per_page}
 
 
-def list_admin_species_cards() -> list[dict[str, object]]:
+def _matches_species_query(
+    label: str,
+    venomous_flag: bool,
+    common_name: str | None,
+    scientific_name: str | None,
+    q: str,
+    venomous: bool | None,
+) -> bool:
+    if venomous is not None and venomous_flag is not venomous:
+        return False
+    if not q:
+        return True
+    needle = q.lower().replace("\u2019", "").replace("'", "")
+    haystack = " ".join(
+        part
+        for part in (label, label.replace("_", " "), common_name or "", scientific_name or "")
+        if part
+    )
+    normalized = haystack.lower().replace("\u2019", "").replace("'", "")
+    return needle in normalized
+
+
+def _paginate_items(items: list[dict[str, object]], page: int, per_page: int) -> dict[str, object]:
+    total = len(items)
+    total_pages = math.ceil(total / per_page) if total > 0 else 0
+    start = (page - 1) * per_page
+    end = start + per_page
+    return {
+        "cards": items[start:end],
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "total_pages": total_pages,
+    }
+
+
+def list_public_species_cards(
+    *,
+    q: str = "",
+    venomous: bool | None = None,
+    page: int = 1,
+    per_page: int = 6,
+) -> dict[str, object]:
     cards_by_label = {card.label: card for card in db.session.query(SnakeCard).all()}
-    return [_admin_slot_dict(label, cards_by_label.get(label)) for label in ALLOWED_LABELS]
+    filtered: list[dict[str, object]] = []
+    for label in ALLOWED_LABELS:
+        card = cards_by_label.get(label)
+        if card is None:
+            continue
+        meta = CANONICAL_SPECIES_BY_LABEL[label]
+        if _matches_species_query(
+            label,
+            bool(meta["venomous"]),
+            card.common_name,
+            card.scientific_name,
+            q,
+            venomous,
+        ):
+            filtered.append(_public_card_dict(card))
+    return _paginate_items(filtered, page, per_page)
+
+
+def list_admin_species_cards(
+    *,
+    q: str = "",
+    venomous: bool | None = None,
+    page: int = 1,
+    per_page: int = 6,
+) -> dict[str, object]:
+    cards_by_label = {card.label: card for card in db.session.query(SnakeCard).all()}
+    filtered: list[dict[str, object]] = []
+    for label in ALLOWED_LABELS:
+        card = cards_by_label.get(label)
+        meta = CANONICAL_SPECIES_BY_LABEL[label]
+        if _matches_species_query(
+            label,
+            bool(meta["venomous"]),
+            card.common_name if card else None,
+            card.scientific_name if card else None,
+            q,
+            venomous,
+        ):
+            filtered.append(_admin_slot_dict(label, card))
+    return _paginate_items(filtered, page, per_page)
 
 
 def upsert_species_card(label: str, validated: dict[str, str], admin: Admin) -> dict[str, object]:

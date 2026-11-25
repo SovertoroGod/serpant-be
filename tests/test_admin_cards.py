@@ -370,3 +370,52 @@ def test_seed_admin_script_is_idempotent(app, monkeypatch):
 
     login_data = _login_admin(app.test_client(), "seeder@example.com", "SeederStrongPass!1")
     assert login_data["admin"]["email"] == "seeder@example.com"
+
+
+def test_species_cards_search_venom_filter_and_pagination(app, client):
+    with app.app_context():
+        init_admin_db()
+        _make_admin("filter@example.com", "FilterPass!123")
+
+    token = _login_admin(client, "filter@example.com", "FilterPass!123")["session_token"]
+
+    # Venomous filter on public and admin endpoints
+    pub_venom = client.get("/species-cards?venomous=venomous")
+    assert pub_venom.status_code == 200
+    pub_venom_json = pub_venom.get_json()
+    assert pub_venom_json["total"] == 3
+    assert all(card["venomous"] is True for card in pub_venom_json["cards"])
+
+    adm_non_venom = client.get(
+        "/admin/species-cards?venomous=non-venomous",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert adm_non_venom.status_code == 200
+    adm_non_venom_json = adm_non_venom.get_json()
+    assert adm_non_venom_json["total"] == 3
+    assert all(slot["venomous"] is False for slot in adm_non_venom_json["cards"])
+
+    # Search filter
+    pub_search = client.get("/species-cards?q=python")
+    assert pub_search.status_code == 200
+    assert pub_search.get_json()["total"] == 2
+
+    # Pagination
+    page1 = client.get(
+        "/admin/species-cards?page=1&per_page=2",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    page2 = client.get(
+        "/admin/species-cards?page=2&per_page=2",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert page1.status_code == 200 and page2.status_code == 200
+    j1, j2 = page1.get_json(), page2.get_json()
+    assert j1["total"] == 6 and j1["total_pages"] == 3 and len(j1["cards"]) == 2
+    assert j2["page"] == 2 and len(j2["cards"]) == 2
+    assert j1["cards"][0]["label"] != j2["cards"][0]["label"]
+
+    # Invalid filter or pagination returns 400
+    assert client.get("/species-cards?venomous=invalid").status_code == 400
+    assert client.get("/species-cards?page=0").status_code == 400
+    assert client.get("/species-cards?per_page=99").status_code == 400
