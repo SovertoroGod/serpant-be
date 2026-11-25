@@ -9,10 +9,23 @@ and deterministic so they can be covered by a service-focused test suite under
 
 from __future__ import annotations
 
+import sqlite3
+
 from flask import current_app
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 
 db = SQLAlchemy()
+
+
+@event.listens_for(Engine, "connect")
+def _set_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+    if isinstance(dbapi_connection, sqlite3.Connection):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys = ON")
+        cursor.close()
+
 
 _BASE_USER_MODEL = """
 CREATE TABLE IF NOT EXISTS user (

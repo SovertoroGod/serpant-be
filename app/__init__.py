@@ -36,6 +36,10 @@ def create_app(test_config=None):
     register_auth_routes(auth_bp)
     register_oauth_routes(auth_bp)
 
+    from app.cli_admin import register_admin_cli
+
+    register_admin_cli(app)
+
     register_blueprints(app)
     app.register_blueprint(auth_bp)
     register_error_handlers(app)

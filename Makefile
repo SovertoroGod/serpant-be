@@ -7,7 +7,7 @@ PORT ?= 5000
 export UV_CACHE_DIR := $(CURDIR)/.tools/cache
 export UV_PYTHON_INSTALL_DIR := $(CURDIR)/.tools/python
 
-.PHONY: help bootstrap setup setup-ml env run init-db test lint format audit-data audit-quality lock
+.PHONY: help bootstrap setup setup-ml env run init-db seed-admin test lint format audit-data audit-quality lock
 
 help:
 	@printf '%s\n' \
@@ -15,6 +15,7 @@ help:
 	  'make setup-ml    Install the locked backend/dev + TensorFlow environment' \
 	  'make run         Start the API on 127.0.0.1:5000 (override HOST / PORT)' \
 	  'make init-db     Initialize SQLite without deleting existing records' \
+	  'make seed-admin  Initialize admin tables/cards and seed an admin account' \
 	  'make test        Run backend and ML foundation tests' \
 	  'make lint        Check Python formatting and lint rules' \
 	  'make format      Format Python source' \
@@ -42,6 +43,9 @@ run:
 
 init-db:
 	$(PYTHON) -m flask --app wsgi:app init-db
+
+seed-admin:
+	$(PYTHON) scripts/seed_admin.py
 
 test:
 	$(PYTHON) -m pytest

@@ -1,0 +1,107 @@
+"""Admin authentication and six-slot species-card management routes."""
+
+from __future__ import annotations
+
+from flask import Blueprint, Response, jsonify, request
+
+from app.models.admin import CANONICAL_SPECIES_BY_LABEL
+from app.services.admin import (
+    MAX_ADMIN_BODY_BYTES,
+    AdminServiceError,
+    authenticate_admin_login,
+    is_valid_email,
+    list_admin_species_cards,
+    revoke_admin_session,
+    upsert_species_card,
+    validate_card_payload,
+    verify_admin_bearer,
+)
+
+bp = Blueprint("admin", __name__, url_prefix="/admin")
+
+
+@bp.after_request
+def _add_no_store_header(response: Response) -> Response:
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _error_response(error: AdminServiceError):
+    return jsonify(error=error.code, message=error.message), error.status_code
+
+
+def _parse_json_object() -> dict:
+    raw = request.get_data()
+    if len(raw) > MAX_ADMIN_BODY_BYTES:
+        raise AdminServiceError("payload_too_large", "Request body is too large.", 400)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        raise AdminServiceError("invalid_json", "Request body must be a valid JSON object.", 400)
+    return payload
+
+
+@bp.post("/auth/login")
+def admin_login():
+    try:
+        payload = _parse_json_object()
+        unknown_keys = set(payload.keys()) - {"email", "password"}
+        if unknown_keys:
+            raise AdminServiceError(
+                "unknown_fields",
+                f"Unsupported fields: {', '.join(sorted(unknown_keys))}.",
+                400,
+            )
+        email = payload.get("email")
+        password = payload.get("password")
+        if not isinstance(email, str) or not is_valid_email(email):
+            raise AdminServiceError("invalid_email", "A valid email address is required.", 400)
+        if not isinstance(password, str) or not password:
+            raise AdminServiceError("invalid_password", "Password is required.", 400)
+
+        client_ip = request.remote_addr or "unknown"
+        result = authenticate_admin_login(email, password, client_ip)
+        return jsonify(result), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.get("/auth/me")
+def admin_me():
+    try:
+        admin, user, _session = verify_admin_bearer(request.headers.get("Authorization", ""))
+        return jsonify({"id": admin.id, "email": user.email, "role": "admin"}), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.post("/auth/logout")
+def admin_logout():
+    try:
+        _admin, _user, session = verify_admin_bearer(request.headers.get("Authorization", ""))
+        revoke_admin_session(session)
+        return jsonify({"status": "ok", "message": "Admin session revoked."}), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.get("/species-cards")
+def admin_list_species_cards():
+    try:
+        verify_admin_bearer(request.headers.get("Authorization", ""))
+        return jsonify({"cards": list_admin_species_cards()}), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.put("/species-cards/<string:label>")
+def admin_update_species_card(label: str):
+    try:
+        admin, _user, _session = verify_admin_bearer(request.headers.get("Authorization", ""))
+        if label not in CANONICAL_SPECIES_BY_LABEL:
+            raise AdminServiceError("invalid_label", "Unsupported species label.", 400)
+        payload = _parse_json_object()
+        validated = validate_card_payload(payload)
+        updated = upsert_species_card(label, validated, admin)
+        return jsonify(updated), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)

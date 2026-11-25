@@ -23,6 +23,7 @@ def test_all_blueprints_are_registered(app):
         "snakes",
         "predict",
         "reports",
+        "admin",
     }
 
 
