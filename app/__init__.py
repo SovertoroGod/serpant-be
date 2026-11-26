@@ -40,6 +40,12 @@ def create_app(test_config=None):
 
     register_admin_cli(app)
 
+    # Prediction artifacts load lazily on the first request, so a missing model
+    # or ML runtime never blocks health, auth, or card routes at startup.
+    from app.services.classifier import ClassifierService
+
+    app.extensions["snake_classifier"] = ClassifierService(app.config["MODEL_DIR"])
+
     register_blueprints(app)
     app.register_blueprint(auth_bp)
     register_error_handlers(app)

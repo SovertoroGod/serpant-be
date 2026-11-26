@@ -28,9 +28,9 @@ def test_all_blueprints_are_registered(app):
 
 
 def test_unimplemented_endpoints_are_not_fake_successes(client):
-    # "/login" and "/register" are real auth endpoints; the unimplemented base
-    # routes still return 404 for everything else.
-    for path in ("/predict", "/users", "/snakes", "/cards"):
+    # "/login", "/register", and "POST /predict" are real endpoints; the
+    # unimplemented base routes still return 404 for everything else.
+    for path in ("/users", "/snakes", "/cards"):
         assert client.get(path).status_code == 404
 
 

@@ -17,6 +17,7 @@ def load_config():
     return {
         "SECRET_KEY": os.getenv("SECRET_KEY", ""),
         "DATABASE": backend_path(os.getenv("DATABASE", "instance/database.db")),
+        "MODEL_DIR": backend_path(os.getenv("MODEL_DIR", "models/mobilenetv2-clean")),
         "MODEL_PATH": backend_path(os.getenv("MODEL_PATH", "models/snake_classifier.keras")),
         "CLASS_NAMES_PATH": backend_path(os.getenv("CLASS_NAMES_PATH", "models/class_names.json")),
         "DATASET_PATH": backend_path(os.getenv("DATASET_PATH", "../dataset")),
@@ -40,6 +41,9 @@ def validate_config(config):
     for key in ("MAX_CONTENT_LENGTH", "JWT_EXPIRATION_SECONDS", "REFRESH_TOKEN_TTL_SECONDS"):
         if type(config[key]) is not int or config[key] <= 0:
             raise ValueError(f"{key} must be a positive integer.")
+    model_dir = config["MODEL_DIR"]
+    if not isinstance(model_dir, str) or not model_dir.strip():
+        raise ValueError("MODEL_DIR must be a non-empty path.")
     threshold = config["CONFIDENCE_THRESHOLD"]
     if type(threshold) not in (int, float) or not 0 <= threshold <= 1:
         raise ValueError("CONFIDENCE_THRESHOLD must be between 0 and 1.")
