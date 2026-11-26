@@ -137,11 +137,41 @@ def verify_password(password: str, stored: str) -> bool:
 # Session/token helpers
 # ---------------------------------------------------------------------------
 
-SESSION_TTL_SECONDS = 60 * 60 * 24 * 7
+# Short-lived signed access credential. The effective TTL comes from the
+# application config (`JWT_EXPIRATION_SECONDS`) so the value is centrally
+# managed; this constant is only the fallback outside an app context.
+ACCESS_TOKEN_TTL_SECONDS = 60 * 60
+
+# Absolute lifetime of a refresh-token family. Rotation never extends it.
+REFRESH_TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30
+
+ACCESS_TOKEN_KIND = "access"
 
 
-def _session_signing_key() -> str:
-    """Return the stable key used to sign/verify session tokens."""
+def _config_int(key: str, default: int) -> int:
+    try:
+        from flask import current_app
+
+        value = current_app.config.get(key)
+    except RuntimeError:  # outside an app context
+        value = None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
+
+
+def access_ttl_seconds() -> int:
+    return _config_int("JWT_EXPIRATION_SECONDS", ACCESS_TOKEN_TTL_SECONDS)
+
+
+def refresh_ttl_seconds() -> int:
+    return _config_int("REFRESH_TOKEN_TTL_SECONDS", REFRESH_TOKEN_TTL_SECONDS)
+
+
+def _signing_key() -> str:
+    """Return the stable key used to sign/verify access tokens."""
     try:
         from flask import current_app
 
@@ -151,40 +181,235 @@ def _session_signing_key() -> str:
     return secret or "serpent-snap-session-fallback-key"
 
 
+# Backwards-compatible alias for code that still imports the old name.
+def _session_signing_key() -> str:
+    return _signing_key()
+
+
+def create_access_token(
+    email: str,
+    provider: str | None = None,
+    user_id: str | int | None = None,
+    session_id: str | None = None,
+    ttl_seconds: int | None = None,
+) -> str:
+    """Create a short-lived, stateless signed access token."""
+    issued_at = int(_utc_now_seconds())
+    expires_at = issued_at + (ttl_seconds or access_ttl_seconds())
+    user_part = "" if user_id is None else str(user_id)
+    parts = [
+        ACCESS_TOKEN_KIND,
+        email,
+        provider or "",
+        user_part,
+        str(issued_at),
+        str(expires_at),
+        session_id or "",
+        secrets.token_hex(8),
+    ]
+    payload = "|".join(parts)
+    signature = _hmac_hex(payload, _signing_key())
+    return f"{payload}.{signature}"
+
+
+def parse_access_token(token: str) -> dict[str, str | None]:
+    """Validate signature, kind and expiry of an access token."""
+    try:
+        payload, signature = token.rsplit(".", 1)
+    except (AttributeError, ValueError) as exc:
+        raise AuthServiceError("invalid access token") from exc
+
+    expected = _hmac_hex(payload, _signing_key())
+    if not hmac.compare_digest(signature, expected):
+        raise AuthServiceError("invalid access token")
+
+    parts = payload.split("|")
+    if len(parts) != 8 or parts[0] != ACCESS_TOKEN_KIND:
+        raise AuthServiceError("invalid access token")
+
+    email = parts[1] or None
+    provider = parts[2] or None
+    user_id = parts[3] or None
+    expires_at = parts[5] or None
+    session_id = parts[6] or None
+
+    try:
+        expired = expires_at is None or is_token_expired(float(expires_at))
+    except ValueError as exc:
+        raise AuthServiceError("invalid access token") from exc
+    if expired:
+        raise AuthServiceError("expired access token")
+
+    return {
+        "kind": ACCESS_TOKEN_KIND,
+        "email": email,
+        "provider": provider,
+        "user_id": user_id,
+        "session_id": session_id,
+        "jti": parts[7] or None,
+        "expires_at": expires_at,
+    }
+
+
+# Deprecated aliases. Session tokens are now access tokens; refresh credentials
+# are opaque random values managed by the functions below.
 def create_session_token(
     email: str,
     provider: str | None = None,
     user_id: str | int | None = None,
+    session_id: str | None = None,
 ) -> str:
-    issued_at = int(_utc_now_seconds())
-    expires_at = issued_at + SESSION_TTL_SECONDS
-    user_part = "" if user_id is None else str(user_id)
-    parts = [email, provider or "", user_part, str(issued_at), str(expires_at)]
-    payload = "|".join(parts)
-    signature = _hmac_hex(payload, _session_signing_key())
-    return f"{payload}.{signature}"
+    return create_access_token(email, provider, user_id, session_id)
 
 
 def parse_session_token(token: str) -> dict[str, str | None]:
-    try:
-        payload, signature = token.rsplit(".", 1)
-    except ValueError as exc:
-        raise AuthServiceError("invalid session token") from exc
+    return parse_access_token(token)
 
-    expected = _hmac_hex(payload, _session_signing_key())
-    if not hmac.compare_digest(signature, expected):
-        raise AuthServiceError("invalid session token")
 
-    parts = payload.split("|")
-    email = parts[0] if len(parts) > 0 and parts[0] else None
-    provider = parts[1] if len(parts) > 1 and parts[1] else None
-    user_id = parts[2] if len(parts) > 2 and parts[2] else None
-    expires_at = parts[4] if len(parts) > 4 and parts[4] else None
+# ---------------------------------------------------------------------------
+# Refresh-token storage and rotation
+# ---------------------------------------------------------------------------
 
-    if expires_at is not None and is_token_expired(float(expires_at)):
-        raise AuthServiceError("expired session token")
+def _hash_refresh_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
-    return {"email": email, "provider": provider, "user_id": user_id, "expires_at": expires_at}
+
+def create_refresh_token(user, session_id: str | None = None):
+    """Mint an opaque refresh token and persist only its hash.
+
+    Returns ``(raw_token, session_id, expires_at)``. The absolute expiry is
+    fixed at creation time and is never extended by rotation.
+    """
+    raw_token = secrets.token_urlsafe(32)
+    family = session_id or secrets.token_urlsafe(16)
+    now = _utc_now_seconds()
+    expires_at = now + refresh_ttl_seconds()
+    row = AuthRefreshToken(
+        user_id=user.id,
+        session_id=family,
+        token_hash=_hash_refresh_token(raw_token),
+        created_at=now,
+        expires_at=expires_at,
+        rotated_at=None,
+        revoked_at=None,
+    )
+    sqlalchemy = _db()
+    sqlalchemy.session.add(row)
+    sqlalchemy.session.commit()
+    return raw_token, family, expires_at
+
+
+def issue_token_pair(user, session_id: str | None = None) -> dict[str, object]:
+    """Issue an access token plus a new refresh-token family credential."""
+    raw_refresh, family, refresh_expires_at = create_refresh_token(user, session_id)
+    access_expires_in = access_ttl_seconds()
+    access_token = create_access_token(user.email, user.provider, user.id, family)
+    return {
+        "access_token": access_token,
+        "access_expires_at": _utc_now_seconds() + access_expires_in,
+        "access_expires_in": access_expires_in,
+        "refresh_token": raw_refresh,
+        "refresh_expires_at": refresh_expires_at,
+        "refresh_expires_in": int(refresh_expires_at - _utc_now_seconds()),
+        "session_id": family,
+    }
+
+
+def rotate_refresh_token(raw_token: str):
+    """Consume a refresh token and return ``(raw_token, session_id, expires_at)``.
+
+    Raises ``AuthServiceError`` for unknown, expired, rotated or revoked
+    credentials. Reuse of an already-rotated token revokes the whole family.
+    """
+    if not isinstance(raw_token, str) or not raw_token:
+        raise AuthServiceError("invalid refresh token")
+
+    sqlalchemy = _db()
+    session = sqlalchemy.session
+    row = (
+        session.query(AuthRefreshToken)
+        .filter(AuthRefreshToken.token_hash == _hash_refresh_token(raw_token))
+        .one_or_none()
+    )
+    now = _utc_now_seconds()
+    if row is None:
+        raise AuthServiceError("invalid refresh token")
+    if row.revoked_at is not None:
+        raise AuthServiceError("revoked refresh token")
+    if row.rotated_at is not None:
+        # A consumed credential was presented again: assume theft and kill
+        # every credential in the family, including the legitimate one.
+        _revoke_family(session, row.session_id, now)
+        session.commit()
+        raise AuthServiceError("refresh token reuse detected")
+    if now >= row.expires_at:
+        raise AuthServiceError("expired refresh token")
+
+    user = session.get(User, row.user_id)
+    if user is None:
+        _revoke_family(session, row.session_id, now)
+        session.commit()
+        raise AuthServiceError("invalid refresh token")
+
+    row.rotated_at = now
+    new_raw = secrets.token_urlsafe(32)
+    new_row = AuthRefreshToken(
+        user_id=row.user_id,
+        session_id=row.session_id,
+        token_hash=_hash_refresh_token(new_raw),
+        created_at=now,
+        expires_at=row.expires_at,
+        rotated_at=None,
+        revoked_at=None,
+    )
+    session.add(new_row)
+    session.commit()
+    return new_raw, row.session_id, row.expires_at
+
+
+def _revoke_family(session, session_id: str, now: float) -> int:
+    return int(
+        session.query(AuthRefreshToken)
+        .filter(
+            AuthRefreshToken.session_id == session_id,
+            AuthRefreshToken.revoked_at.is_(None),
+        )
+        .update({"revoked_at": now}, synchronize_session=False)
+    )
+
+
+def revoke_refresh_token(raw_token: str) -> bool:
+    """Revoke the family that owns this refresh token. Returns True if found."""
+    if not isinstance(raw_token, str) or not raw_token:
+        return False
+    sqlalchemy = _db()
+    session = sqlalchemy.session
+    row = (
+        session.query(AuthRefreshToken)
+        .filter(AuthRefreshToken.token_hash == _hash_refresh_token(raw_token))
+        .one_or_none()
+    )
+    if row is None:
+        return False
+    _revoke_family(session, row.session_id, _utc_now_seconds())
+    session.commit()
+    return True
+
+
+def revoke_user_refresh_tokens(user_id: int) -> int:
+    """Revoke every refresh family owned by a user (e.g. logout-all)."""
+    sqlalchemy = _db()
+    session = sqlalchemy.session
+    count = (
+        session.query(AuthRefreshToken)
+        .filter(
+            AuthRefreshToken.user_id == user_id,
+            AuthRefreshToken.revoked_at.is_(None),
+        )
+        .update({"revoked_at": _utc_now_seconds()}, synchronize_session=False)
+    )
+    session.commit()
+    return int(count)
 
 
 def create_code_challenge(verifier: str, challenge_method: str = "S256") -> str:
@@ -244,6 +469,19 @@ class OAuthAccessToken(db.Model):  # type: ignore[no-redef]
     created_at = db.Column(db.Float, nullable=False)
 
     user = db.relationship("User", backref=db.backref("oauth_tokens", lazy="select"))
+
+
+class AuthRefreshToken(db.Model):  # type: ignore[no-redef]
+    __tablename__ = "auth_refresh_token"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    session_id = db.Column(db.String(64), nullable=False)
+    token_hash = db.Column(db.String(64), unique=True, nullable=False)
+    created_at = db.Column(db.Float, nullable=False)
+    expires_at = db.Column(db.Float, nullable=False)
+    rotated_at = db.Column(db.Float, nullable=True)
+    revoked_at = db.Column(db.Float, nullable=True)
 
 
 def session_db() -> SQLAlchemy:

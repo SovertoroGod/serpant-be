@@ -316,6 +316,8 @@ def parse_species_query_params(args: Mapping[str, str]) -> dict[str, object]:
     """Validate optional search, venom filter, and pagination query parameters."""
     raw_q = args.get("q", "")
     q = raw_q.strip() if isinstance(raw_q, str) else ""
+    raw_name = args.get("name", "")
+    name = raw_name.strip() if isinstance(raw_name, str) else ""
 
     raw_venom = args.get("venomous", "").strip().lower()
     venomous: bool | None
@@ -351,7 +353,7 @@ def parse_species_query_params(args: Mapping[str, str]) -> dict[str, object]:
             400,
         )
 
-    return {"q": q, "venomous": venomous, "page": page, "per_page": per_page}
+    return {"q": q, "name": name, "venomous": venomous, "page": page, "per_page": per_page}
 
 
 def _matches_species_query(
@@ -361,19 +363,25 @@ def _matches_species_query(
     scientific_name: str | None,
     q: str,
     venomous: bool | None,
+    name: str = "",
 ) -> bool:
     if venomous is not None and venomous_flag is not venomous:
         return False
-    if not q:
-        return True
-    needle = q.lower().replace("\u2019", "").replace("'", "")
     haystack = " ".join(
         part
         for part in (label, label.replace("_", " "), common_name or "", scientific_name or "")
         if part
     )
     normalized = haystack.lower().replace("\u2019", "").replace("'", "")
-    return needle in normalized
+    if q:
+        needle = q.lower().replace("\u2019", "").replace("'", "")
+        if needle not in normalized:
+            return False
+    if name:
+        needle = name.lower().replace("\u2019", "").replace("'", "")
+        if needle not in normalized:
+            return False
+    return True
 
 
 def _paginate_items(items: list[dict[str, object]], page: int, per_page: int) -> dict[str, object]:
@@ -393,6 +401,7 @@ def _paginate_items(items: list[dict[str, object]], page: int, per_page: int) ->
 def list_public_species_cards(
     *,
     q: str = "",
+    name: str = "",
     venomous: bool | None = None,
     page: int = 1,
     per_page: int = 6,
@@ -411,6 +420,7 @@ def list_public_species_cards(
             card.scientific_name,
             q,
             venomous,
+            name,
         ):
             filtered.append(_public_card_dict(card))
     return _paginate_items(filtered, page, per_page)
@@ -419,6 +429,7 @@ def list_public_species_cards(
 def list_admin_species_cards(
     *,
     q: str = "",
+    name: str = "",
     venomous: bool | None = None,
     page: int = 1,
     per_page: int = 6,
@@ -435,6 +446,7 @@ def list_admin_species_cards(
             card.scientific_name if card else None,
             q,
             venomous,
+            name,
         ):
             filtered.append(_admin_slot_dict(label, card))
     return _paginate_items(filtered, page, per_page)

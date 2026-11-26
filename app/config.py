@@ -27,6 +27,7 @@ def load_config():
         "MAX_CONTENT_LENGTH": int(os.getenv("MAX_CONTENT_LENGTH", "8388608")),
         "CONFIDENCE_THRESHOLD": float(os.getenv("CONFIDENCE_THRESHOLD", "0.6")),
         "JWT_EXPIRATION_SECONDS": int(os.getenv("JWT_EXPIRATION_SECONDS", "3600")),
+        "REFRESH_TOKEN_TTL_SECONDS": int(os.getenv("REFRESH_TOKEN_TTL_SECONDS", "2592000")),
     }
 
 
@@ -36,7 +37,7 @@ def validate_config(config):
         raise ValueError(
             "SECRET_KEY must contain at least 32 characters. Run make env to generate it."
         )
-    for key in ("MAX_CONTENT_LENGTH", "JWT_EXPIRATION_SECONDS"):
+    for key in ("MAX_CONTENT_LENGTH", "JWT_EXPIRATION_SECONDS", "REFRESH_TOKEN_TTL_SECONDS"):
         if type(config[key]) is not int or config[key] <= 0:
             raise ValueError(f"{key} must be a positive integer.")
     threshold = config["CONFIDENCE_THRESHOLD"]

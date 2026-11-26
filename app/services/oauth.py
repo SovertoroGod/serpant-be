@@ -20,8 +20,8 @@ import base64
 import hashlib
 import hmac
 import json
-import re
 import os
+import re
 import secrets
 import time
 from typing import Any, Dict
@@ -38,7 +38,7 @@ from app.services.auth import (
     OAuthState,
     UnknownProviderError,
     create_oauth_state,
-    create_session_token,
+    issue_token_pair,
     session_db,
 )
 
@@ -155,19 +155,25 @@ def register_oauth_routes(auth_bp: Blueprint) -> None:
             user = _upsert_oauth_user(provider, identity.get("id"), email, display_name)
         except ValueError:
             return jsonify(error="account_exists", message="Sign in using your existing account method; automatic account linking is disabled"), 409
-        session_token = create_session_token(user.email, user.provider, user.id)
-        expires_at = time.time() + 60 * 60 * 24 * 7
+        tokens = issue_token_pair(user)
         return (
             jsonify(
                 status="ok",
+                token_type="Bearer",
                 user_id=user.id,
                 email=user.email,
                 provider=user.provider,
                 provider_id=user.provider_id,
                 display_name=user.display_name,
-                session_token=session_token,
-                expires_at=expires_at,
-                expires_in=60 * 60 * 24 * 7,
+                access_token=tokens["access_token"],
+                access_expires_at=tokens["access_expires_at"],
+                access_expires_in=tokens["access_expires_in"],
+                refresh_token=tokens["refresh_token"],
+                refresh_expires_at=tokens["refresh_expires_at"],
+                refresh_expires_in=tokens["refresh_expires_in"],
+                session_token=tokens["access_token"],
+                expires_at=tokens["access_expires_at"],
+                expires_in=tokens["access_expires_in"],
             ),
             200,
         )

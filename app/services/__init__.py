@@ -74,6 +74,26 @@ CREATE INDEX IF NOT EXISTS ix_oauth_access_token_provider_user_id
 """
 
 
+_REFRESH_TOKEN_TABLE = """
+CREATE TABLE IF NOT EXISTS auth_refresh_token (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    rotated_at REAL,
+    revoked_at REAL,
+    FOREIGN KEY (user_id) REFERENCES user (id)
+);
+
+CREATE INDEX IF NOT EXISTS ix_auth_refresh_token_session_id
+    ON auth_refresh_token (session_id);
+CREATE INDEX IF NOT EXISTS ix_auth_refresh_token_user_id
+    ON auth_refresh_token (user_id);
+"""
+
+
 def init_db(app) -> None:
     # Flask-SQLAlchemy reads the database URI from SQLALCHEMY_DATABASE_URI.
     # The app config keeps DATABASE as the source of truth, so mirror it
@@ -86,6 +106,7 @@ def init_db(app) -> None:
             _BASE_USER_MODEL,
             _OAUTH_STATE_TABLE,
             _ACCESS_TOKEN_TABLE,
+            _REFRESH_TOKEN_TABLE,
         ):
             for stmt in statement.split(";"):
                 if stmt.strip():
@@ -135,3 +156,16 @@ class OAuthAccessToken(db.Model):  # type: ignore[no-redef]
     created_at = db.Column(db.Float, nullable=False)
 
     user = db.relationship("User", backref=db.backref("oauth_tokens", lazy="select"))
+
+
+class AuthRefreshToken(db.Model):  # type: ignore[no-redef]
+    __tablename__ = "auth_refresh_token"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    session_id = db.Column(db.String(64), nullable=False)
+    token_hash = db.Column(db.String(64), unique=True, nullable=False)
+    created_at = db.Column(db.Float, nullable=False)
+    expires_at = db.Column(db.Float, nullable=False)
+    rotated_at = db.Column(db.Float, nullable=True)
+    revoked_at = db.Column(db.Float, nullable=True)

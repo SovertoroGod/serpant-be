@@ -92,6 +92,7 @@ def admin_list_species_cards():
         params = parse_species_query_params(request.args)
         result = list_admin_species_cards(
             q=str(params["q"]),
+            name=str(params["name"]),
             venomous=params["venomous"],  # type: ignore[arg-type]
             page=int(params["page"]),  # type: ignore[arg-type]
             per_page=int(params["per_page"]),  # type: ignore[arg-type]

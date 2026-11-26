@@ -11,12 +11,18 @@ from flask import jsonify, request
 
 from app.services.auth import (
     PROVIDER_MODEL,
+    AuthRefreshToken,
     OAuthAccessToken,
     User,
     _db,
-    create_session_token,
+    access_ttl_seconds,
+    create_access_token,
     hash_password,
-    parse_session_token,
+    issue_token_pair,
+    parse_access_token,
+    revoke_refresh_token,
+    revoke_user_refresh_tokens,
+    rotate_refresh_token,
     verify_password,
 )
 
@@ -25,23 +31,40 @@ def _now() -> float:
     return __import__("time").time()
 
 
-def _auth_response(
-    user,
-    email: str,
-    provider: str | None,
-    session_token: str,
-    expires_at: float,
-) -> dict[str, object]:
+def _auth_response(user, tokens: dict[str, object]) -> dict[str, object]:
+    """Build the token-pair response shared by every sign-in route.
+
+    ``session_token``/``expires_at``/``expires_in`` remain as aliases for the
+    access credential until all callers have migrated to the explicit fields.
+    """
     return {
         "status": "ok",
+        "token_type": "Bearer",
         "user_id": user.id,
         "email": user.email,
         "provider": user.provider,
         "provider_id": user.provider_id,
-        "session_token": session_token,
-        "expires_at": expires_at,
-        "expires_in": 60 * 60 * 24 * 7,
+        "access_token": tokens["access_token"],
+        "access_expires_at": tokens["access_expires_at"],
+        "access_expires_in": tokens["access_expires_in"],
+        "refresh_token": tokens["refresh_token"],
+        "refresh_expires_at": tokens["refresh_expires_at"],
+        "refresh_expires_in": tokens["refresh_expires_in"],
+        "session_token": tokens["access_token"],
+        "expires_at": tokens["access_expires_at"],
+        "expires_in": tokens["access_expires_in"],
     }
+
+
+def _bearer_access_claims(token: str) -> dict[str, str | None]:
+    return parse_access_token(token)
+
+
+def _refresh_token_from_request(payload: dict) -> str | None:
+    value = payload.get("refresh_token") if isinstance(payload, dict) else None
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
 
 
 def _user_payload(user) -> dict[str, object]:
@@ -106,10 +129,8 @@ def register_auth_routes(auth_bp) -> None:
             if _duplicate_email(email):
                 return jsonify(error="email_exists", message="email is already registered"), 409
             raise
-        session_token = create_session_token(user.email, user.provider, user.id)
-        expires_at = _now() + 60 * 60 * 24 * 7
-        body = _auth_response(user, user.email, user.provider, session_token, expires_at)
-        return jsonify(body), 201
+        tokens = issue_token_pair(user)
+        return jsonify(_auth_response(user, tokens)), 201
 
     auth_bp.add_url_rule("/register", view_func=register, methods=["POST"])
 
@@ -134,19 +155,25 @@ def register_auth_routes(auth_bp) -> None:
         if not user or not _is_local_identity(user, password):
             return jsonify(error="invalid_credentials", message="invalid email or password"), 401
 
-        session_token = create_session_token(user.email, user.provider, user.id)
-        expires_at = _now() + 60 * 60 * 24 * 7
-        return jsonify(_auth_response(user, user.email, user.provider, session_token, expires_at))
+        return jsonify(_auth_response(user, issue_token_pair(user)))
 
     auth_bp.add_url_rule("/login", view_func=login, methods=["POST"])
 
     def logout():
+        payload = request.get_json(silent=True) or {}
+        refresh_token = _refresh_token_from_request(payload)
+        if refresh_token and revoke_refresh_token(refresh_token):
+            return jsonify(status="ok", message="session cleared")
+
         authorization = request.headers.get("Authorization", "")
         if authorization.startswith("Bearer "):
             try:
-                claims = parse_session_token(authorization[len("Bearer "):])
+                claims = _bearer_access_claims(authorization[len("Bearer "):])
             except Exception:
-                return jsonify(error="invalid_session", message="invalid session token"), 401
+                return jsonify(error="invalid_token", message="invalid access token"), 401
+            user_id = claims.get("user_id")
+            if user_id:
+                revoke_user_refresh_tokens(int(user_id))
             if claims.get("email"):
                 return _clear_session(claims["email"])
         return jsonify(status="ok", message="session cleared")
@@ -158,15 +185,15 @@ def register_auth_routes(auth_bp) -> None:
         if not authorization.startswith("Bearer "):
             return jsonify(error="missing_token", message="Bearer token required"), 401
         try:
-            claims = parse_session_token(authorization[len("Bearer "):])
+            claims = _bearer_access_claims(authorization[len("Bearer "):])
         except Exception:
-            return jsonify(error="invalid_token", message="invalid session token"), 401
+            return jsonify(error="invalid_token", message="invalid access token"), 401
         if not claims.get("email"):
             return jsonify(error="invalid_token", message="empty session claims"), 401
         user = _find_user_by(claims["email"], claims["provider"] or "local")
         if not user:
             return _clear_session(claims["email"]), 401
-        # Token signature and expiry are already validated by parse_session_token.
+        # Token signature and expiry are already validated by parse_access_token.
         if user.id != int(claims.get("user_id") or -1):
             return _clear_session(claims["email"]), 401
         return jsonify(_user_payload(user))
@@ -174,21 +201,41 @@ def register_auth_routes(auth_bp) -> None:
     auth_bp.add_url_rule("/me", view_func=me, methods=["GET"])
 
     def refresh():
-        authorization = request.headers.get("Authorization", "")
-        if not authorization.startswith("Bearer "):
-            return jsonify(error="missing_token", message="Bearer token required"), 401
+        payload = request.get_json(silent=True) or {}
+        raw_refresh = _refresh_token_from_request(payload)
+        if not raw_refresh:
+            return (
+                jsonify(error="missing_token", message="refresh_token is required"),
+                401,
+            )
         try:
-            claims = parse_session_token(authorization[len("Bearer "):])
+            new_refresh, session_id, _expires_at = rotate_refresh_token(raw_refresh)
         except Exception:
-            return jsonify(error="invalid_token", message="invalid session token"), 401
-        if not claims.get("email"):
-            return jsonify(error="invalid_token", message="empty session claims"), 401
-        user = _find_user_by(claims["email"], claims["provider"] or "local")
-        if not user or not user.password_hash:
-            return jsonify(error="invalid_user", message="user is not locally authenticated"), 401
-        session_token = create_session_token(user.email, user.provider, user.id)
-        expires_at = _now() + 60 * 60 * 24 * 7
-        return jsonify(_auth_response(user, user.email, user.provider, session_token, expires_at))
+            return (
+                jsonify(
+                    error="invalid_refresh_token",
+                    message="refresh token is invalid, expired, or already used",
+                ),
+                401,
+            )
+
+        user = _find_user_by_session_id(session_id)
+        if not user:
+            revoke_refresh_token(new_refresh)
+            return jsonify(error="invalid_user", message="session owner no longer exists"), 401
+
+        access_expires_in = access_ttl_seconds()
+        access_token = create_access_token(user.email, user.provider, user.id, session_id)
+        tokens = {
+            "access_token": access_token,
+            "access_expires_at": _now() + access_expires_in,
+            "access_expires_in": access_expires_in,
+            "refresh_token": new_refresh,
+            "refresh_expires_at": _expires_at,
+            "refresh_expires_in": int(_expires_at - _now()),
+            "session_id": session_id,
+        }
+        return jsonify(_auth_response(user, tokens))
 
     auth_bp.add_url_rule("/refresh", view_func=refresh, methods=["POST"])
 
@@ -217,10 +264,7 @@ def register_auth_routes(auth_bp) -> None:
                 409,
             )
         if existing:
-            session_token = create_session_token(existing.email, provider, existing.id)
-            expires_at = _now() + 60 * 60 * 24 * 7
-            body = _auth_response(existing, existing.email, provider, session_token, expires_at)
-            return jsonify(body)
+            return jsonify(_auth_response(existing, issue_token_pair(existing)))
 
         return (
             jsonify(
@@ -236,9 +280,14 @@ def register_auth_routes(auth_bp) -> None:
         authorization = request.headers.get("Authorization", "")
         if not authorization.startswith("Bearer "):
             return jsonify(error="missing_token", message="Bearer token required"), 401
-        claims = parse_session_token(authorization[len("Bearer "):])
+        try:
+            claims = _bearer_access_claims(authorization[len("Bearer "):])
+        except Exception:
+            return jsonify(error="invalid_token", message="invalid access token"), 401
         if not claims.get("email"):
             return jsonify(error="invalid_token", message="empty session claims"), 401
+        if claims.get("user_id"):
+            revoke_user_refresh_tokens(int(claims["user_id"]))
         return _clear_session(claims["email"])
 
     auth_bp.add_url_rule("/logout-oauth", view_func=logout_oauth, methods=["POST"])
@@ -256,6 +305,21 @@ def _find_user_by(email: str, provider: str | None) -> User | None:
     if provider:
         query = query.filter(User.provider == provider)
     return query.one_or_none()
+
+
+def _find_user_by_session_id(session_id: str) -> User | None:
+    from app.services.auth import session_db
+
+    row = (
+        session_db()
+        .session
+        .query(AuthRefreshToken)
+        .filter(AuthRefreshToken.session_id == session_id)
+        .first()
+    )
+    if row is None:
+        return None
+    return session_db().session.get(User, row.user_id)
 
 
 def _find_oauth_user(provider: str, identity: str) -> User | None:
@@ -287,7 +351,7 @@ def _current_user_id() -> int | None:
     if not authorization.startswith("Bearer "):
         return None
     try:
-        claims = parse_session_token(authorization[len("Bearer "):])
+        claims = _bearer_access_claims(authorization[len("Bearer "):])
     except Exception:
         return None
     if not claims.get("user_id"):
