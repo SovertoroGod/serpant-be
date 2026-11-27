@@ -24,6 +24,7 @@ def test_all_blueprints_are_registered(app):
         "predict",
         "reports",
         "admin",
+        "history",
     }
 
 

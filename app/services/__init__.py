@@ -94,6 +94,27 @@ CREATE INDEX IF NOT EXISTS ix_auth_refresh_token_user_id
 """
 
 
+_PREDICTION_HISTORY_TABLE = """
+CREATE TABLE IF NOT EXISTS prediction_history (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id         INTEGER NOT NULL,
+    model_id        TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('accepted', 'rejected')),
+    predicted_class TEXT,
+    confidence      REAL NOT NULL,
+    threshold       REAL NOT NULL,
+    image_filename  TEXT NOT NULL,
+    image_mime      TEXT NOT NULL,
+    image_bytes     INTEGER NOT NULL,
+    created_at      REAL NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES user (id)
+);
+
+CREATE INDEX IF NOT EXISTS ix_prediction_history_user_created
+    ON prediction_history (user_id, created_at);
+"""
+
+
 def init_db(app) -> None:
     # Flask-SQLAlchemy reads the database URI from SQLALCHEMY_DATABASE_URI.
     # The app config keeps DATABASE as the source of truth, so mirror it
@@ -107,6 +128,7 @@ def init_db(app) -> None:
             _OAUTH_STATE_TABLE,
             _ACCESS_TOKEN_TABLE,
             _REFRESH_TOKEN_TABLE,
+            _PREDICTION_HISTORY_TABLE,
         ):
             for stmt in statement.split(";"):
                 if stmt.strip():

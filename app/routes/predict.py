@@ -6,6 +6,11 @@ from flask import Blueprint, current_app, jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from app.services.classifier import BundleError
+from app.services.history import (
+    HistoryAuthError,
+    save_prediction,
+    user_from_authorization,
+)
 from app.services.images import MAX_UPLOAD_BYTES, ImageUploadError
 
 bp = Blueprint("predict", __name__)
@@ -34,9 +39,12 @@ def handle_too_large(_error_response):
 def predict():
     service = _service()
     if service is None:
-        return _error(
-            "model_unavailable", "The prediction model is not available right now.", 503
-        )
+        return _error("model_unavailable", "The prediction model is not available right now.", 503)
+
+    try:
+        user = user_from_authorization(request.headers.get("Authorization"))
+    except HistoryAuthError as exc:
+        return _error("invalid_token", str(exc), exc.status_code)
 
     content_length = request.content_length
     if content_length is not None and content_length > current_app.config["MAX_CONTENT_LENGTH"]:
@@ -77,6 +85,18 @@ def predict():
         current_app.logger.exception("Prediction failed")
         return _error("prediction_failed", "The prediction could not be completed.", 500)
 
-    response = jsonify(result.to_dict())
+    payload = result.to_dict()
+    if user is not None:
+        # History is a convenience: a storage failure must not throw away the
+        # prediction the user already waited for. The response simply omits
+        # `history_id`, and the client reports that it was not saved.
+        try:
+            record = save_prediction(user.id, result, bytes(raw))
+        except Exception:
+            current_app.logger.exception("Could not save prediction history")
+        else:
+            payload["history_id"] = record.id
+
+    response = jsonify(payload)
     response.headers.update(NO_STORE_HEADERS)
     return response, 200
