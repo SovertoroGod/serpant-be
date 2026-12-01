@@ -1,5 +1,10 @@
+# Serving runtime. Training/conversion needs ml/requirements-ml.txt (TensorFlow).
+ai-edge-litert==2.4.1
 Flask==3.1.2
 Flask-Cors==6.0.1
+Flask-SQLAlchemy==3.1.1
+numpy==2.2.6
+Pillow==12.0.0
 PyJWT==2.10.1
 python-dotenv==1.2.1
-Pillow==12.0.0
+SQLAlchemy==2.1.9

@@ -3,6 +3,11 @@
 The bundle directory is trusted, backend-relative configuration. Labels,
 preprocessing, threshold, and run ID are always read from that directory; the
 serving code never substitutes an environment threshold or a sorted label list.
+
+Two artifact formats are supported. ``model.tflite`` is preferred because the
+LiteRT runtime fits PythonAnywhere's free tier, where TensorFlow cannot run
+inside website code. ``model.keras`` remains a fallback for environments that
+have TensorFlow but no LiteRT wheel.
 """
 
 from __future__ import annotations
@@ -18,7 +23,8 @@ import numpy as np
 
 from app.services.images import DEFAULT_IMAGE_SIZE, decode_upload
 
-MODEL_FILENAME = "model.keras"
+KERAS_MODEL_FILENAME = "model.keras"
+TFLITE_MODEL_FILENAME = "model.tflite"
 CLASS_NAMES_FILENAME = "class_names.json"
 METADATA_FILENAME = "metadata.json"
 PREPROCESSING_FILENAME = "preprocessing.json"
@@ -78,6 +84,7 @@ class ModelBundle:
     threshold: float
     model_id: str
     image_size: tuple[int, int]
+    model_format: str = "keras"
 
     @property
     def label_count(self) -> int:
@@ -102,6 +109,74 @@ class PredictionResult:
         }
 
 
+class LiteRTRuntimeMissing(Exception):
+    """The LiteRT package is not installed in this environment."""
+
+
+class LiteRTPredictor:
+    """Adapt a LiteRT interpreter to the call surface ``classify`` uses.
+
+    A LiteRT interpreter is not reentrant, which is why ``ClassifierService``
+    serializes inference with its lock: one interpreter per process, one
+    request in flight at a time.
+    """
+
+    def __init__(self, interpreter: Any):
+        inputs = interpreter.get_input_details()
+        outputs = interpreter.get_output_details()
+        if len(inputs) != 1 or len(outputs) != 1:
+            raise BundleError("The prediction model expects unsupported inputs.")
+        self._interpreter = interpreter
+        self._input = inputs[0]
+        self._output = outputs[0]
+
+    @property
+    def input_shape(self) -> tuple[int, ...]:
+        return tuple(int(value) for value in self._input["shape"])
+
+    @property
+    def output_shape(self) -> tuple[int, ...]:
+        return tuple(int(value) for value in self._output["shape"])
+
+    @property
+    def input_dtype(self) -> np.dtype:
+        return np.dtype(self._input["dtype"])
+
+    def __call__(self, pixels: np.ndarray, training: bool = False) -> np.ndarray:
+        batch = np.asarray(pixels, dtype=self.input_dtype)
+        if batch.shape != self.input_shape:
+            raise ModelOutputError()
+        self._interpreter.set_tensor(self._input["index"], batch)
+        self._interpreter.invoke()
+        return self._interpreter.get_tensor(self._output["index"])
+
+
+def _load_litert(path: Path) -> LiteRTPredictor:
+    try:
+        from ai_edge_litert.interpreter import Interpreter
+    except Exception as exc:  # pragma: no cover - depends on the environment
+        raise LiteRTRuntimeMissing() from exc
+    try:
+        # One thread keeps the interpreter inside PythonAnywhere's web worker
+        # model, which dislikes framework-created thread pools.
+        interpreter = Interpreter(model_path=str(path), num_threads=1)
+        interpreter.allocate_tensors()
+    except Exception as exc:
+        raise BundleError("The prediction model could not be loaded.") from exc
+    return LiteRTPredictor(interpreter)
+
+
+def _load_keras(path: Path) -> Any:
+    try:
+        import tensorflow as tf
+    except Exception as exc:  # pragma: no cover - depends on the environment
+        raise BundleError("The prediction model runtime is not installed.") from exc
+    try:
+        return tf.keras.models.load_model(str(path), compile=False, safe_mode=True)
+    except Exception as exc:
+        raise BundleError("The prediction model could not be loaded.") from exc
+
+
 def _read_json(path: Path) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -121,20 +196,27 @@ def _sha256(path: Path) -> str:
 
 
 def validate_bundle(directory: str | Path) -> dict[str, object]:
-    """Validate a bundle directory without importing TensorFlow.
+    """Validate a bundle directory without importing an inference runtime.
 
     Returns the parsed labels, threshold, model ID, and image size. Any
     disagreement between files is a hard failure: serving must not run under an
-    ID or policy the artifact does not actually have.
+    ID or policy the artifact does not actually have. At least one model
+    artifact must exist; every artifact that is present must match its recorded
+    checksum.
     """
     root = Path(directory)
     if not root.is_dir():
         raise BundleError("The prediction model directory is missing.")
 
-    required = (MODEL_FILENAME, CLASS_NAMES_FILENAME, METADATA_FILENAME, PREPROCESSING_FILENAME)
+    required = (CLASS_NAMES_FILENAME, METADATA_FILENAME, PREPROCESSING_FILENAME)
     for name in required:
         if not (root / name).is_file():
             raise BundleError(f"The model bundle is incomplete: {name}.")
+
+    keras_path = root / KERAS_MODEL_FILENAME
+    tflite_path = root / TFLITE_MODEL_FILENAME
+    if not keras_path.is_file() and not tflite_path.is_file():
+        raise BundleError("The model bundle is incomplete: no model artifact.")
 
     labels_raw = _read_json(root / CLASS_NAMES_FILENAME)
     metadata = _read_json(root / METADATA_FILENAME)
@@ -179,11 +261,17 @@ def validate_bundle(directory: str | Path) -> dict[str, object]:
     if preprocessing.get("rescaling_embedded") is not True:
         raise BundleError("The model bundle preprocessing contract is not supported.")
 
-    expected_checksum = metadata.get("model_sha256")
-    if not isinstance(expected_checksum, str) or not expected_checksum:
-        raise BundleError("The model bundle checksum is missing.")
-    if _sha256(root / MODEL_FILENAME) != expected_checksum:
-        raise BundleError("The model bundle checksum does not match its metadata.")
+    for path, checksum_key in (
+        (keras_path, "model_sha256"),
+        (tflite_path, "model_tflite_sha256"),
+    ):
+        if not path.is_file():
+            continue
+        expected_checksum = metadata.get(checksum_key)
+        if not isinstance(expected_checksum, str) or not expected_checksum:
+            raise BundleError("The model bundle checksum is missing.")
+        if _sha256(path) != expected_checksum:
+            raise BundleError("The model bundle checksum does not match its metadata.")
 
     return {
         "labels": EXPECTED_CLASSES,
@@ -230,17 +318,21 @@ class ClassifierService:
 
     def _load(self) -> ModelBundle:
         validated = validate_bundle(self.model_dir)
-        try:
-            import tensorflow as tf
-        except Exception as exc:  # pragma: no cover - depends on the environment
-            raise BundleError("The prediction model runtime is not installed.") from exc
+        tflite_path = self.model_dir / TFLITE_MODEL_FILENAME
+        keras_path = self.model_dir / KERAS_MODEL_FILENAME
 
-        try:
-            model = tf.keras.models.load_model(
-                str(self.model_dir / MODEL_FILENAME), compile=False, safe_mode=True
-            )
-        except Exception as exc:
-            raise BundleError("The prediction model could not be loaded.") from exc
+        if tflite_path.is_file():
+            try:
+                model = _load_litert(tflite_path)
+                model_format = "tflite"
+            except LiteRTRuntimeMissing:
+                if not keras_path.is_file():
+                    raise BundleError("The prediction model runtime is not installed.") from None
+                model = _load_keras(keras_path)
+                model_format = "keras"
+        else:
+            model = _load_keras(keras_path)
+            model_format = "keras"
 
         input_shape = getattr(model, "input_shape", None)
         output_shape = getattr(model, "output_shape", None)
@@ -250,6 +342,8 @@ class ClassifierService:
             raise BundleError("The prediction model input shape is not supported.")
         if output_shape is None or int(output_shape[-1]) != len(EXPECTED_CLASSES):
             raise BundleError("The prediction model output shape is not supported.")
+        if np.dtype(getattr(model, "input_dtype", np.float32)) != np.dtype(np.float32):
+            raise BundleError("The prediction model input type is not supported.")
 
         return ModelBundle(
             directory=self.model_dir,
@@ -258,6 +352,7 @@ class ClassifierService:
             threshold=validated["threshold"],  # type: ignore[arg-type]
             model_id=validated["model_id"],  # type: ignore[arg-type]
             image_size=validated["image_size"],  # type: ignore[arg-type]
+            model_format=model_format,
         )
 
     def _ensure_bundle(self) -> ModelBundle:

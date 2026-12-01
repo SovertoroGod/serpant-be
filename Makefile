@@ -7,12 +7,13 @@ PORT ?= 5000
 export UV_CACHE_DIR := $(CURDIR)/.tools/cache
 export UV_PYTHON_INSTALL_DIR := $(CURDIR)/.tools/python
 
-.PHONY: help bootstrap setup setup-ml env run init-db seed-admin test lint format audit-data audit-quality lock
+.PHONY: help bootstrap setup setup-ml convert-tflite env run init-db seed-admin test lint format audit-data audit-quality lock
 
 help:
 	@printf '%s\n' \
 	  'make setup       Install the locked backend/dev environment and create local .env' \
 	  'make setup-ml    Install the locked backend/dev + TensorFlow environment' \
+	  'make convert-tflite  Publish model.tflite for TensorFlow-free hosts (needs setup-ml)' \
 	  'make run         Start the API on 127.0.0.1:5000 (override HOST / PORT)' \
 	  'make init-db     Initialize SQLite without deleting existing records' \
 	  'make seed-admin  Initialize admin tables/cards and seed an admin account' \
@@ -34,6 +35,9 @@ setup: bootstrap
 setup-ml: bootstrap
 	$(UV) pip sync --python $(PYTHON) requirements-ml.lock
 	$(PYTHON) scripts/setup_env.py
+
+convert-tflite:
+	$(PYTHON) scripts/convert_to_tflite.py
 
 env: bootstrap
 	$(PYTHON) scripts/setup_env.py

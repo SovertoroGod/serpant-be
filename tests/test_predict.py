@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import shutil
@@ -350,6 +351,31 @@ def test_checksum_mismatch_is_rejected(bundle_copy):
         validate_bundle(bundle_copy)
 
 
+def test_tflite_checksum_mismatch_is_rejected(bundle_copy):
+    with (bundle_copy / "model.tflite").open("ab") as handle:
+        handle.write(b"tampered")
+    with pytest.raises(BundleError):
+        validate_bundle(bundle_copy)
+
+
+def test_bundle_without_a_model_artifact_is_unavailable(bundle_copy):
+    (bundle_copy / "model.keras").unlink()
+    (bundle_copy / "model.tflite").unlink()
+    with pytest.raises(BundleError):
+        validate_bundle(bundle_copy)
+
+
+def test_the_bundle_records_a_verified_tflite_artifact():
+    metadata = json.loads((BUNDLE_DIR / "metadata.json").read_text(encoding="utf-8"))
+    artifact = BUNDLE_DIR / "model.tflite"
+    assert artifact.is_file()
+    assert metadata["model_tflite_bytes"] == artifact.stat().st_size
+    assert metadata["model_tflite_sha256"] == hashlib.sha256(artifact.read_bytes()).hexdigest()
+    assert metadata["tflite"]["input_shape"] == [1, 224, 224, 3]
+    assert metadata["tflite"]["output_shape"] == [1, 7]
+    assert metadata["tflite"]["parity"]["verified"] is True
+
+
 # --- Service behavior --------------------------------------------------------
 
 
@@ -409,6 +435,52 @@ def test_real_bundle_produces_a_contract_result():
         assert result.predicted_class in EXPECTED_CLASSES
     else:
         assert result.predicted_class is None
+
+
+def test_tflite_only_bundle_serves_predictions(bundle_copy):
+    """The PythonAnywhere deployment ships model.tflite and no model.keras."""
+    pytest.importorskip("ai_edge_litert")
+    (bundle_copy / "model.keras").unlink()
+
+    service = ClassifierService(bundle_copy)
+    result = service.classify(image_bytes(size=(320, 240)))
+
+    assert service._bundle is not None
+    assert service._bundle.model_format == "tflite"
+    assert result.model_id == "mobilenetv2-clean"
+    assert result.status in {"accepted", "rejected"}
+
+
+def test_keras_only_bundle_serves_predictions(bundle_copy):
+    pytest.importorskip("tensorflow")
+    (bundle_copy / "model.tflite").unlink()
+
+    service = ClassifierService(bundle_copy)
+    result = service.classify(image_bytes(size=(320, 240)))
+
+    assert service._bundle is not None
+    assert service._bundle.model_format == "keras"
+    assert result.model_id == "mobilenetv2-clean"
+    assert result.status in {"accepted", "rejected"}
+
+
+def test_tflite_predictions_match_keras():
+    tf = pytest.importorskip("tensorflow")
+    litert = pytest.importorskip("ai_edge_litert.interpreter")
+
+    pixels = np.random.default_rng(7).uniform(0, 255, (1, 224, 224, 3)).astype(np.float32)
+    keras_model = tf.keras.models.load_model(str(BUNDLE_DIR / "model.keras"), compile=False)
+    expected = np.asarray(keras_model(pixels, training=False))
+
+    interpreter = litert.Interpreter(model_path=str(BUNDLE_DIR / "model.tflite"))
+    interpreter.allocate_tensors()
+    input_detail = interpreter.get_input_details()[0]
+    output_detail = interpreter.get_output_details()[0]
+    interpreter.set_tensor(input_detail["index"], pixels)
+    interpreter.invoke()
+    actual = interpreter.get_tensor(output_detail["index"])
+
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
 
 
 def test_serving_pixels_match_the_exported_preprocessing():
