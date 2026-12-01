@@ -22,6 +22,10 @@ from app.services.admin import (
     validate_card_payload,
     verify_admin_bearer,
 )
+from app.services.dataset_samples import (
+    list_preprocessing_options,
+    load_preprocessing_sample,
+)
 from app.services.model_insights import load_model_insights
 from app.services.user_accounts import (
     create_user_account,
@@ -209,6 +213,44 @@ def admin_model_insights():
             current_app.config["RESULTS_PATH"],
         )
         return jsonify(insights), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.get("/model/preprocessing-options")
+def admin_preprocessing_options():
+    """Dataset splits and class counts available for the preprocessing view."""
+    try:
+        verify_admin_bearer(request.headers.get("Authorization", ""))
+        options = list_preprocessing_options(
+            current_app.config["DATASET_SAMPLE_PATH"],
+            current_app.config["MODEL_DIR"],
+        )
+        return jsonify(options), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.get("/model/preprocessing-sample")
+def admin_preprocessing_sample():
+    """One dataset image walked through the served preprocessing pipeline."""
+    try:
+        verify_admin_bearer(request.headers.get("Authorization", ""))
+        split = request.args.get("split", "")
+        class_name = request.args.get("class", "")
+        raw_index = request.args.get("index", "0")
+        try:
+            index = int(raw_index)
+        except (TypeError, ValueError):
+            raise AdminServiceError("invalid_sample", "Sample index must be a number.", 400)
+        sample = load_preprocessing_sample(
+            current_app.config["DATASET_SAMPLE_PATH"],
+            current_app.config["MODEL_DIR"],
+            split,
+            class_name,
+            index,
+        )
+        return jsonify(sample), 200
     except AdminServiceError as exc:
         return _error_response(exc)
 

@@ -21,6 +21,11 @@ def load_config():
         "MODEL_PATH": backend_path(os.getenv("MODEL_PATH", "models/snake_classifier.keras")),
         "CLASS_NAMES_PATH": backend_path(os.getenv("CLASS_NAMES_PATH", "models/class_names.json")),
         "DATASET_PATH": backend_path(os.getenv("DATASET_PATH", "../dataset")),
+        # Dataset used only for admin preprocessing previews; set this to the
+        # split folder the exported model was trained on (dataset-clean by default).
+        "DATASET_SAMPLE_PATH": backend_path(
+            os.getenv("DATASET_SAMPLE_PATH", "../dataset-clean")
+        ),
         "RESULTS_PATH": backend_path(os.getenv("RESULTS_PATH", "results")),
         "PREDICTION_UPLOAD_DIR": backend_path(
             os.getenv("PREDICTION_UPLOAD_DIR", "instance/prediction-images")
