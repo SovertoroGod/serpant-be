@@ -25,6 +25,9 @@ LOGIN_THROTTLE_WINDOW_SECONDS = 15 * 60
 LOGIN_THROTTLE_MAX_ATTEMPTS = 5
 MAX_ADMIN_BODY_BYTES = 16 * 1024
 MIN_PASSWORD_LENGTH = 10
+ADMIN_SORT_FIELDS = ("id", "email", "is_active", "created_at")
+ADMIN_SORT_ORDERS = ("asc", "desc")
+ADMIN_SEARCH_MAX_LENGTH = 100
 
 CARD_FIELD_LIMITS: dict[str, int] = {
     "common_name": 100,
@@ -384,18 +387,45 @@ def _matches_species_query(
     return True
 
 
-def _paginate_items(items: list[dict[str, object]], page: int, per_page: int) -> dict[str, object]:
+def _paginate_items(
+    items: list[dict[str, object]], page: int, per_page: int, key: str = "cards"
+) -> dict[str, object]:
     total = len(items)
     total_pages = math.ceil(total / per_page) if total > 0 else 0
     start = (page - 1) * per_page
     end = start + per_page
     return {
-        "cards": items[start:end],
+        key: items[start:end],
         "total": total,
         "page": page,
         "per_page": per_page,
         "total_pages": total_pages,
     }
+
+
+def parse_pagination_params(
+    args: Mapping[str, str], *, default_per_page: int = 10
+) -> tuple[int, int]:
+    """Validate page/per_page query parameters shared by the list endpoints."""
+    raw_page = args.get("page", "1")
+    raw_per_page = args.get("per_page", str(default_per_page))
+    try:
+        page = int(raw_page.strip() if isinstance(raw_page, str) else raw_page)
+        per_page = int(raw_per_page.strip() if isinstance(raw_per_page, str) else raw_per_page)
+    except (TypeError, ValueError) as exc:
+        raise AdminServiceError(
+            "invalid_pagination",
+            "page and per_page must be positive integers.",
+            400,
+        ) from exc
+
+    if page < 1 or per_page < 1 or per_page > 50:
+        raise AdminServiceError(
+            "invalid_pagination",
+            "page must be >= 1 and per_page must be between 1 and 50.",
+            400,
+        )
+    return page, per_page
 
 
 def list_public_species_cards(
@@ -540,6 +570,234 @@ def create_local_admin_user(email: str, password: str) -> tuple[User, Admin]:
     db.session.add(admin)
     db.session.commit()
     return user, admin
+
+
+def _admin_account_dict(admin: Admin, user: User) -> dict[str, object]:
+    return {
+        "id": admin.id,
+        "email": user.email,
+        "is_active": bool(admin.is_active),
+        "created_at": admin.created_at,
+    }
+
+
+def parse_admin_list_params(args: Mapping[str, str]) -> tuple[str, str, str, int, int]:
+    """Validate optional search, sort, order, and pagination parameters for the admin list."""
+    raw_q = args.get("q", "")
+    q = raw_q.strip() if isinstance(raw_q, str) else ""
+    if len(q) > ADMIN_SEARCH_MAX_LENGTH:
+        raise AdminServiceError(
+            "invalid_search",
+            f"q must be at most {ADMIN_SEARCH_MAX_LENGTH} characters.",
+            400,
+        )
+
+    raw_sort = args.get("sort", "id")
+    sort = raw_sort.strip().lower() if isinstance(raw_sort, str) else "id"
+    raw_order = args.get("order", "asc")
+    order = raw_order.strip().lower() if isinstance(raw_order, str) else "asc"
+
+    if sort not in ADMIN_SORT_FIELDS:
+        raise AdminServiceError(
+            "invalid_sort",
+            f"sort must be one of: {', '.join(ADMIN_SORT_FIELDS)}.",
+            400,
+        )
+    if order not in ADMIN_SORT_ORDERS:
+        raise AdminServiceError("invalid_sort", "order must be one of: asc, desc.", 400)
+    page, per_page = parse_pagination_params(args)
+    return q, sort, order, page, per_page
+
+
+def list_admin_accounts(
+    *, q: str = "", sort: str = "id", order: str = "asc", page: int = 1, per_page: int = 10
+) -> dict[str, object]:
+    """Return admin memberships with login email and active flag, optionally filtered."""
+    rows = db.session.query(Admin, User).join(User, Admin.user_id == User.id).all()
+    needle = q.lower()
+    if needle:
+        rows = [(admin, user) for admin, user in rows if needle in user.email.lower()]
+    sort_keys = {
+        "id": lambda pair: pair[0].id,
+        "email": lambda pair: pair[1].email,
+        "is_active": lambda pair: bool(pair[0].is_active),
+        "created_at": lambda pair: pair[0].created_at,
+    }
+    if sort not in sort_keys:
+        raise AdminServiceError(
+            "invalid_sort",
+            f"sort must be one of: {', '.join(ADMIN_SORT_FIELDS)}.",
+            400,
+        )
+    # Python's sort is stable, so equal keys keep their ascending-id order as a tiebreak.
+    rows.sort(key=sort_keys[sort], reverse=order == "desc")
+    admins = [_admin_account_dict(admin, user) for admin, user in rows]
+    return _paginate_items(admins, page, per_page, key="admins")
+
+
+def _active_admin_count() -> int:
+    return int(db.session.query(Admin).filter(Admin.is_active.is_(True)).count())
+
+
+def _revoke_admin_sessions(admin_id: int) -> int:
+    return int(
+        db.session.query(AdminSession)
+        .filter(
+            AdminSession.admin_id == admin_id,
+            AdminSession.revoked_at.is_(None),
+        )
+        .update({"revoked_at": _now()}, synchronize_session=False)
+    )
+
+
+def validate_admin_create_payload(payload: object) -> dict[str, str]:
+    if not isinstance(payload, dict):
+        raise AdminServiceError("invalid_payload", "Request body must be a JSON object.", 400)
+    unknown_keys = set(payload.keys()) - {"email", "password"}
+    if unknown_keys:
+        raise AdminServiceError(
+            "unknown_fields",
+            f"Unsupported fields: {', '.join(sorted(unknown_keys))}.",
+            400,
+        )
+    email = payload.get("email")
+    password = payload.get("password")
+    if not isinstance(email, str) or not is_valid_email(email):
+        raise AdminServiceError("invalid_email", "A valid email address is required.", 400)
+    if not isinstance(password, str) or len(password) < MIN_PASSWORD_LENGTH:
+        raise AdminServiceError(
+            "weak_password",
+            f"Password must be at least {MIN_PASSWORD_LENGTH} characters.",
+            400,
+        )
+    return {"email": normalize_email(email), "password": password}
+
+
+def validate_admin_update_payload(payload: object) -> dict[str, object]:
+    if not isinstance(payload, dict):
+        raise AdminServiceError("invalid_payload", "Request body must be a JSON object.", 400)
+    unknown_keys = set(payload.keys()) - {"email", "password", "is_active"}
+    if unknown_keys:
+        raise AdminServiceError(
+            "unknown_fields",
+            f"Unsupported fields: {', '.join(sorted(unknown_keys))}.",
+            400,
+        )
+    if not payload:
+        raise AdminServiceError(
+            "missing_field",
+            "Provide at least one of: email, password, is_active.",
+            400,
+        )
+
+    cleaned: dict[str, object] = {}
+    if "email" in payload:
+        email = payload["email"]
+        if not isinstance(email, str) or not is_valid_email(email):
+            raise AdminServiceError("invalid_email", "A valid email address is required.", 400)
+        cleaned["email"] = normalize_email(email)
+    if "password" in payload:
+        password = payload["password"]
+        if not isinstance(password, str) or len(password) < MIN_PASSWORD_LENGTH:
+            raise AdminServiceError(
+                "weak_password",
+                f"Password must be at least {MIN_PASSWORD_LENGTH} characters.",
+                400,
+            )
+        cleaned["password"] = password
+    if "is_active" in payload:
+        is_active = payload["is_active"]
+        if not isinstance(is_active, bool):
+            raise AdminServiceError("invalid_type", "is_active must be a boolean.", 400)
+        cleaned["is_active"] = is_active
+    return cleaned
+
+
+def create_admin_account(payload: object) -> dict[str, object]:
+    """Create a new local user and active admin membership."""
+    validated = validate_admin_create_payload(payload)
+    user, admin = create_local_admin_user(validated["email"], validated["password"])
+    return _admin_account_dict(admin, user)
+
+
+def update_admin_account(
+    admin_id: int, actor_admin_id: int, payload: object
+) -> dict[str, object]:
+    """Update an admin's email, password, or active flag with self/last-admin guards."""
+    changes = validate_admin_update_payload(payload)
+    admin = db.session.get(Admin, admin_id)
+    if admin is None:
+        raise AdminServiceError("not_found", "No admin found with that id.", 404)
+    user = db.session.get(User, admin.user_id)
+    if user is None:
+        raise AdminServiceError("not_found", "Admin login identity is missing.", 404)
+
+    deactivating = "is_active" in changes and changes["is_active"] is False and admin.is_active
+    if deactivating:
+        if admin.id == actor_admin_id:
+            raise AdminServiceError(
+                "cannot_deactivate_self",
+                "You cannot deactivate your own admin account.",
+                409,
+            )
+        if _active_admin_count() <= 1:
+            raise AdminServiceError(
+                "last_admin",
+                "At least one active admin account is required.",
+                409,
+            )
+
+    now = _now()
+    if "email" in changes:
+        normalized = str(changes["email"])
+        if normalized != user.email:
+            clash = db.session.query(User).filter(User.email == normalized).one_or_none()
+            if clash is not None:
+                raise AdminServiceError(
+                    "user_exists", "A user with that email already exists.", 409
+                )
+            user.email = normalized
+            user.updated_at = now
+
+    if "password" in changes:
+        user.password_hash = hash_password(str(changes["password"]))
+        user.updated_at = now
+        if admin.id != actor_admin_id:
+            _revoke_admin_sessions(admin.id)
+
+    if "is_active" in changes:
+        is_active = bool(changes["is_active"])
+        if deactivating:
+            _revoke_admin_sessions(admin.id)
+        admin.is_active = is_active
+
+    db.session.commit()
+    return _admin_account_dict(admin, user)
+
+
+def delete_admin_account(admin_id: int, actor_admin_id: int) -> dict[str, object]:
+    """Remove an admin membership and revoke its sessions; the user login remains."""
+    admin = db.session.get(Admin, admin_id)
+    if admin is None:
+        raise AdminServiceError("not_found", "No admin found with that id.", 404)
+    if admin.id == actor_admin_id:
+        raise AdminServiceError(
+            "cannot_delete_self",
+            "You cannot remove your own admin access.",
+            409,
+        )
+    if admin.is_active and _active_admin_count() <= 1:
+        raise AdminServiceError(
+            "last_admin",
+            "At least one active admin account is required.",
+            409,
+        )
+
+    _revoke_admin_sessions(admin.id)
+    removed_id = admin.id
+    db.session.delete(admin)
+    db.session.commit()
+    return {"status": "ok", "id": removed_id}
 
 
 def disable_admin_by_email(email: str) -> tuple[Admin, int]:

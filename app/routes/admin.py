@@ -2,20 +2,33 @@
 
 from __future__ import annotations
 
-from flask import Blueprint, Response, jsonify, request
+from flask import Blueprint, Response, current_app, jsonify, request
 
 from app.models.admin import CANONICAL_SPECIES_BY_LABEL
 from app.services.admin import (
     MAX_ADMIN_BODY_BYTES,
     AdminServiceError,
     authenticate_admin_login,
+    create_admin_account,
+    delete_admin_account,
     is_valid_email,
+    list_admin_accounts,
     list_admin_species_cards,
+    parse_admin_list_params,
     parse_species_query_params,
     revoke_admin_session,
+    update_admin_account,
     upsert_species_card,
     validate_card_payload,
     verify_admin_bearer,
+)
+from app.services.model_insights import load_model_insights
+from app.services.user_accounts import (
+    create_user_account,
+    delete_user_account,
+    list_user_accounts,
+    parse_user_list_params,
+    update_user_account,
 )
 
 bp = Blueprint("admin", __name__, url_prefix="/admin")
@@ -85,6 +98,90 @@ def admin_logout():
         return _error_response(exc)
 
 
+@bp.get("/admins")
+def admin_list_admins():
+    try:
+        verify_admin_bearer(request.headers.get("Authorization", ""))
+        q, sort, order, page, per_page = parse_admin_list_params(request.args)
+        return jsonify(
+            list_admin_accounts(q=q, sort=sort, order=order, page=page, per_page=per_page)
+        ), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.post("/admins")
+def admin_create_admin():
+    try:
+        verify_admin_bearer(request.headers.get("Authorization", ""))
+        created = create_admin_account(_parse_json_object())
+        return jsonify(created), 201
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.patch("/admins/<int:admin_id>")
+def admin_update_admin(admin_id: int):
+    try:
+        actor, _user, _session = verify_admin_bearer(request.headers.get("Authorization", ""))
+        updated = update_admin_account(admin_id, actor.id, _parse_json_object())
+        return jsonify(updated), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.delete("/admins/<int:admin_id>")
+def admin_delete_admin(admin_id: int):
+    try:
+        actor, _user, _session = verify_admin_bearer(request.headers.get("Authorization", ""))
+        return jsonify(delete_admin_account(admin_id, actor.id)), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.get("/users")
+def admin_list_users():
+    try:
+        verify_admin_bearer(request.headers.get("Authorization", ""))
+        q, provider, sort, order, page, per_page = parse_user_list_params(request.args)
+        return jsonify(
+            list_user_accounts(
+                q=q, provider=provider, sort=sort, order=order, page=page, per_page=per_page
+            )
+        ), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.post("/users")
+def admin_create_user():
+    try:
+        verify_admin_bearer(request.headers.get("Authorization", ""))
+        created = create_user_account(_parse_json_object())
+        return jsonify(created), 201
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.patch("/users/<int:user_id>")
+def admin_update_user(user_id: int):
+    try:
+        verify_admin_bearer(request.headers.get("Authorization", ""))
+        updated = update_user_account(user_id, _parse_json_object())
+        return jsonify(updated), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.delete("/users/<int:user_id>")
+def admin_delete_user(user_id: int):
+    try:
+        _admin, actor, _session = verify_admin_bearer(request.headers.get("Authorization", ""))
+        return jsonify(delete_user_account(user_id, actor.id)), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
 @bp.get("/species-cards")
 def admin_list_species_cards():
     try:
@@ -98,6 +195,20 @@ def admin_list_species_cards():
             per_page=int(params["per_page"]),  # type: ignore[arg-type]
         )
         return jsonify(result), 200
+    except AdminServiceError as exc:
+        return _error_response(exc)
+
+
+@bp.get("/model/insights")
+def admin_model_insights():
+    """Deep-learning bundle and validation results used by the dashboard."""
+    try:
+        verify_admin_bearer(request.headers.get("Authorization", ""))
+        insights = load_model_insights(
+            current_app.config["MODEL_DIR"],
+            current_app.config["RESULTS_PATH"],
+        )
+        return jsonify(insights), 200
     except AdminServiceError as exc:
         return _error_response(exc)
 
